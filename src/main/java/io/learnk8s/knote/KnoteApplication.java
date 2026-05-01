@@ -27,6 +27,8 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.resource.PathResourceResolver;
+import io.minio.*;
+import jakarta.annotation.PostConstruct;
 
 import java.io.File;
 import java.util.Collections;
@@ -85,10 +87,13 @@ class KnoteConfig implements WebMvcConfigurer {
 class KnoteProperties {
     @Value("${uploadDir:/tmp/uploads/}")
     private String uploadDir;
+    @Value("${minioHost:minio}")
+    private String minioHost;
 
-    public String getUploadDir() {
-        return uploadDir;
-    }
+    public String getUploadDir() { return uploadDir; }
+    public void setUploadDir(String uploadDir) { this.uploadDir = uploadDir; }
+    public String getMinioHost() { return minioHost; }
+    public void setMinioHost(String minioHost) { this.minioHost = minioHost; }
 }
 
 @Controller
@@ -101,7 +106,24 @@ class KNoteController {
 
     private Parser parser = Parser.builder().build();
     private HtmlRenderer renderer = HtmlRenderer.builder().build();
+    private MinioClient minioClient;
 
+    @PostConstruct
+    public void init() throws Exception {
+        minioClient = MinioClient.builder()
+                .endpoint("http://" + properties.getMinioHost() + ":9000")
+                .credentials("minioadmin", "minioadmin")
+                .build();
+        boolean bucketExists = minioClient.bucketExists(
+                BucketExistsArgs.builder().bucket("knote").build());
+        if (!bucketExists) {
+            minioClient.makeBucket(MakeBucketArgs.builder().bucket("knote").build());
+            minioClient.setBucketPolicy(SetBucketPolicyArgs.builder()
+                    .bucket("knote")
+                    .config("{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":[\"*\"]},\"Action\":[\"s3:GetObject\"],\"Resource\":[\"arn:aws:s3:::knote/*\"]}]}")
+                    .build());
+        }
+    }
 
     @GetMapping("/")
     public String index(Model model) {
@@ -115,7 +137,6 @@ class KNoteController {
                             @RequestParam(required = false) String publish,
                             @RequestParam(required = false) String upload,
                             Model model) throws Exception {
-
         if (publish != null && publish.equals("Publish")) {
             saveNote(description, model);
             getAllNotes(model);
@@ -132,7 +153,6 @@ class KNoteController {
         return "index";
     }
 
-
     private void getAllNotes(Model model) {
         List<Note> notes = notesRepository.findAll();
         Collections.reverse(notes);
@@ -140,26 +160,24 @@ class KNoteController {
     }
 
     private void uploadImage(MultipartFile file, String description, Model model) throws Exception {
-        File uploadsDir = new File(properties.getUploadDir());
-        if (!uploadsDir.exists()) {
-            uploadsDir.mkdir();
-        }
         String fileId = UUID.randomUUID().toString() + "." +
                 file.getOriginalFilename().split("\\.")[1];
-        file.transferTo(new File(properties.getUploadDir() + fileId));
-        model.addAttribute("description",
-                description + " ![](/uploads/" + fileId + ")");
+        minioClient.putObject(PutObjectArgs.builder()
+                .bucket("knote")
+                .object(fileId)
+                .stream(file.getInputStream(), file.getSize(), -1)
+                .contentType(file.getContentType())
+                .build());
+        String imageUrl = "http://" + properties.getMinioHost() + ":9000/knote/" + fileId;
+        model.addAttribute("description", description + " ![](" + imageUrl + ")");
     }
 
     private void saveNote(String description, Model model) {
         if (description != null && !description.trim().isEmpty()) {
-            //We need to translate markup to HTML
             Node document = parser.parse(description.trim());
             String html = renderer.render(document);
             notesRepository.save(new Note(null, html));
-            //After publish you need to clean up the textarea
             model.addAttribute("description", "");
         }
     }
-
 }
